@@ -491,6 +491,7 @@ def test_ldap_krb5__access_provider_krb5_enforces_k5login(client: Client, provid
         (None, "FILE:%d/krb5cc_%u", "FILE:/tmp/krb5cc_{user}"),
         ("/tmp/ccaches/%r/%u", "FILE:%d/krb5cc_%u", "FILE:/tmp/ccaches/{realm}/{user}/krb5cc_{user}"),
         ("%h/.ccaches", "FILE:%d/krb5cc_%u", "FILE:{home}/.ccaches/krb5cc_{user}"),
+        (None, "%h/ccache_dir/krb5cc_%u", "FILE:{home}/ccache_dir/krb5cc_{user}"),
         ("/tmp/unused_ccachedir", "FILE:/tmp/krb5cc_%U", "FILE:/tmp/krb5cc_{uid}"),
     ],
 )
@@ -514,6 +515,7 @@ def test_ldap_krb5__krb5_ccachedir_substitutions_are_created_correctly(
         5. Start SSSD with a clean cache
         6. Resolve user1 to read its uid and home directory
         7. Create the parent directory owned by user1 when it is missing
+        8. Label home-based ccache directories with user_tmp_t for SELinux
     :steps:
         1. Authenticate user1 over SSH
         2. Check that the user session is given the expected KRB5CCNAME
@@ -554,6 +556,14 @@ def test_ldap_krb5__krb5_ccachedir_substitutions_are_created_correctly(
         parent = residual.rsplit("/", 1)[0]
         if not client.fs.exists(parent):
             client.fs.mkdir_p(parent, mode="0700", user="user1")
+
+        # krb5_child runs in the sssd_t SELinux domain, which is not allowed
+        # to write to user home directories (user_home_dir_t, user_home_t).
+        # Label ccache directories inside the user home with user_tmp_t,
+        # which sssd_t is allowed to manage, so that the authentication
+        # succeeds on SELinux-enforcing systems.
+        if parent == passwd.home or parent.startswith(passwd.home + "/"):
+            client.host.conn.run(f"chcon -t user_tmp_t '{parent}'", raise_on_error=False)
 
     with client.ssh("user1", "Secret123") as ssh:
         krb5ccname = ssh.run("echo $KRB5CCNAME", raise_on_error=False).stdout.strip()
