@@ -10,6 +10,7 @@ sssd_krb5_locator_plugin fallback across AD, Samba, IPA, LDAP+KRB5, and IPA trus
 from __future__ import annotations
 
 import pytest
+from sssd_test_framework.misc import realm_mixed_case
 from sssd_test_framework.roles.ad import AD
 from sssd_test_framework.roles.base import BaseLinuxRole
 from sssd_test_framework.roles.client import Client
@@ -19,63 +20,21 @@ from sssd_test_framework.roles.kdc import KDC
 from sssd_test_framework.roles.samba import Samba
 from sssd_test_framework.topology import KnownTopology, KnownTopologyGroup
 
-PUBCONF = "/var/lib/sss/pubconf"
-
-
-def _list_pubconf(host: BaseLinuxRole) -> set[str]:
-    """List the files SSSD keeps in its pubconf directory."""
-    result = host.host.conn.run(f"ls -1 {PUBCONF}", raise_on_error=False)
-    if result.rc != 0 or not result.stdout.strip():
-        return set()
-    return set(result.stdout.splitlines())
-
-
-def _mixed_case(realm: str) -> str:
-    """Return the realm with a leading upper-case letter and the rest lower-case."""
-    assert len(realm) >= 2, f"Expected multi-character realm, got {realm!r}"
-    return realm[0].upper() + realm[1:].lower()
-
-
-def _resolved_address(role: BaseLinuxRole, hostname: str) -> str:
-    """Return the IPv4 address the host resolves the given name to."""
-    result = role.host.conn.run(f"getent ahostsv4 {hostname} | head -1 | cut -d' ' -f1")
-    address = result.stdout.strip()
-    assert address, f"Failed to resolve {hostname} to an IPv4 address!"
-    return address
-
-
-def _seed_stale_kdcinfo_files(host: BaseLinuxRole, realm: str, address: str) -> None:
-    """Plant stale lower-case and mixed-case kdcinfo files and an unrelated realm file.
-
-    The files carry a working KDC address so that a consumer picking them up
-    through the locator plugin is not broken by a dead address.
-    """
-    for name in (
-        f"kdcinfo.{realm.lower()}",
-        f"kdcinfo.{_mixed_case(realm)}",
-        "kdcinfo.OTHER.REALM",
-    ):
-        host.fs.backup(f"{PUBCONF}/{name}")
-        host.fs.write(f"{PUBCONF}/{name}", f"{address}\n")
-
 
 def _assert_upper_kdcinfo_and_cleanup(host: BaseLinuxRole, realm: str) -> None:
     """The upper-case kdcinfo file exists and stale same-realm case variants are gone."""
-    files = _list_pubconf(host)
+    files = host.kdcinfo.files()
 
     assert f"kdcinfo.{realm.upper()}" in files, f"Missing kdcinfo.{realm.upper()}: {files}!"
     assert f"kdcinfo.{realm.lower()}" not in files, f"Stale kdcinfo.{realm.lower()} not removed: {files}!"
-    assert f"kdcinfo.{_mixed_case(realm)}" not in files, f"Stale mixed-case file not removed: {files}!"
+    assert f"kdcinfo.{realm_mixed_case(realm)}" not in files, f"Stale mixed-case file not removed: {files}!"
     assert "kdcinfo.OTHER.REALM" in files, "Unrelated realm file should not be removed!"
 
 
-def _isolate_krb5_conf(client: Client, realm: str) -> None:
-    """Leave libkrb5 no other way to the KDC than the locator plugin."""
-    client.fs.backup("/etc/krb5.conf")
-    client.fs.write(
-        "/etc/krb5.conf",
-        "[libdefaults]\n" f" default_realm = {realm}\n" " dns_lookup_kdc = false\n" " dns_lookup_realm = false\n",
-    )
+def _seed_unrelated_realm_file(client: Client, address: str) -> None:
+    """Plant an info file of an unrelated realm, which must never be removed."""
+    client.fs.backup(client.kdcinfo.path("kdc", "OTHER.REALM"))
+    client.fs.write(client.kdcinfo.path("kdc", "OTHER.REALM"), f"{address}\n")
 
 
 def _assert_locator_fallback_and_precedence(
@@ -87,14 +46,14 @@ def _assert_locator_fallback_and_precedence(
     case_insensitive_kdc: bool,
 ) -> None:
     """Exercise exact-case lookup, upper-case fallback, precedence and the one-way behaviour."""
-    upper, lower, mixed = realm.upper(), realm.lower(), _mixed_case(realm)
-    upper_kdcinfo = f"{PUBCONF}/kdcinfo.{upper}"
-    lower_kdcinfo = f"{PUBCONF}/kdcinfo.{lower}"
+    upper, lower, mixed = realm.upper(), realm.lower(), realm_mixed_case(realm)
+    upper_kdcinfo = client.kdcinfo.path("kdc", upper)
+    lower_kdcinfo = client.kdcinfo.path("kdc", lower)
 
-    address = client.fs.read(upper_kdcinfo).strip()
+    address = client.kdcinfo.read("kdc", upper)
     assert address, f"{upper_kdcinfo} is empty!"
 
-    _isolate_krb5_conf(client, upper)
+    client.kdcinfo.isolate_krb5_conf(upper)
 
     # 1. An upper-case request finds the exact-case file on every KDC implementation
     result = client.host.conn.run(
@@ -112,7 +71,7 @@ def _assert_locator_fallback_and_precedence(
         )
         diag = f"{result.stdout}\n{result.stderr}"
         assert (
-            f"open failed [{PUBCONF}/kdcinfo.{candidate}]" in diag
+            f"open failed [{client.kdcinfo.path('kdc', candidate)}]" in diag
         ), f"Locator did not try the exact-case file first for {candidate}: {diag}"
         assert (
             "Cannot find KDC for realm" not in diag
@@ -168,7 +127,10 @@ def test_kdcinfo__dc_providers_upper_case_and_locator_fallback(client: Client, p
     provider.user("kdcuser1").add(password="Secret123")
     realm = provider.realm
 
-    _seed_stale_kdcinfo_files(client, realm, _resolved_address(client, provider.host.hostname))
+    address = client.kdcinfo.resolved_address(provider.host.hostname)
+    client.kdcinfo.remove_all()
+    client.kdcinfo.seed_stale(realm, address)
+    _seed_unrelated_realm_file(client, address)
     client.sssd.start()
 
     result = client.tools.wait_for_condition(f"id {provider.fqn('kdcuser1')}")
@@ -220,21 +182,24 @@ def test_kdcinfo__ldap_gssapi_force_upper_case_toggle_and_locator_fallback(
     client.sssd.domain["krb5_realm"] = lower_realm
     client.sssd.domain["ldap_force_upper_case_realm"] = "false"
 
-    client.fs.backup(f"{PUBCONF}/kdcinfo.{upper_realm}")
-    client.fs.write(f"{PUBCONF}/kdcinfo.{upper_realm}", f"{_resolved_address(client, kdc.host.hostname)}\n")
+    address = client.kdcinfo.resolved_address(kdc.host.hostname)
+    client.kdcinfo.remove_all()
+    client.fs.backup(client.kdcinfo.path("kdc", upper_realm))
+    client.fs.write(client.kdcinfo.path("kdc", upper_realm), f"{address}\n")
     client.sssd.start()
     result = client.tools.wait_for_condition("id kdcuser1")
     assert result.rc == 0, "User is not resolvable!"
 
-    files = _list_pubconf(client)
+    files = client.kdcinfo.files()
     assert f"kdcinfo.{lower_realm}" in files, f"Expected lower-case kdcinfo in {files}!"
     assert f"kdcinfo.{upper_realm}" in files, f"Upper-case file should not be removed: {files}!"
 
     # Phase 2: with the option on, the realm is upper-cased and case variants removed
     client.sssd.stop()
     client.sssd.clear(db=True, memcache=True, logs=True)
-    client.fs.rm(f"{PUBCONF}/kdcinfo.{upper_realm}")
-    _seed_stale_kdcinfo_files(client, kdc.realm, _resolved_address(client, kdc.host.hostname))
+    client.fs.rm(client.kdcinfo.path("kdc", upper_realm))
+    client.kdcinfo.seed_stale(kdc.realm, address)
+    _seed_unrelated_realm_file(client, address)
 
     client.sssd.domain["ldap_force_upper_case_realm"] = "true"
     client.sssd.start()
@@ -249,6 +214,53 @@ def test_kdcinfo__ldap_gssapi_force_upper_case_toggle_and_locator_fallback(
         "Secret123",
         case_insensitive_kdc=False,
     )
+
+
+@pytest.mark.importance("medium")
+@pytest.mark.authentication
+@pytest.mark.topology(KnownTopology.LDAP_KRB5)
+def test_kdcinfo__kpasswdinfo_keeps_the_configured_realm_case(client: Client, provider: GenericProvider, kdc: KDC):
+    """
+    :title: The kpasswdinfo file keeps the configured realm case while the kdcinfo file
+     is upper-cased
+    :setup:
+        1. Create user "kdcuser1" in LDAP and its Kerberos principal
+        2. Configure SSSD with a GSSAPI bind, a mixed-case krb5_realm,
+           ldap_force_upper_case_realm = true and a krb5 chpass provider
+        3. Start SSSD and resolve the user
+    :steps:
+        1. Trigger an authentication attempt over SSH
+        2. List the info files in the pubconf directory
+    :expectedresults:
+        1. An authentication attempt is made
+        2. The kdcinfo file is upper-cased, the kpasswdinfo file keeps the
+           configured realm case
+    :customerscenario: False
+    """
+    provider.user("kdcuser1").add(uid=50002, gid=50002, password="Secret123")
+    kdc.principal("kdcuser1").add(password="Secret123")
+
+    mixed_realm = realm_mixed_case(kdc.realm)
+
+    client.kdcinfo.remove_all()
+    client.sssd.common.sasl_gssapi(kdc)
+    client.sssd.domain["krb5_realm"] = mixed_realm
+    client.sssd.domain["ldap_force_upper_case_realm"] = "true"
+    client.sssd.domain["chpass_provider"] = "krb5"
+    client.sssd.domain["krb5_kpasswd"] = kdc.host.hostname
+
+    client.sssd.start()
+    result = client.tools.wait_for_condition("id kdcuser1")
+    assert result.rc == 0, "User is not resolvable!"
+
+    # The authentication fails on the case-sensitive KDB, but the attempt already
+    # makes the krb5 auth provider resolve the KPASSWD service.
+    client.auth.ssh.password("kdcuser1", "Secret123")
+
+    files = client.kdcinfo.files()
+    assert f"kdcinfo.{kdc.realm.upper()}" in files, f"Missing upper-case kdcinfo: {files}!"
+    assert f"kpasswdinfo.{mixed_realm}" in files, f"Missing kpasswdinfo with the configured case: {files}!"
+    assert f"kpasswdinfo.{kdc.realm.upper()}" not in files, f"kpasswdinfo must not be upper-cased: {files}!"
 
 
 @pytest.mark.importance("high")
@@ -282,10 +294,13 @@ def test_kdcinfo__ipa_trust_subdomain_upper_case_and_locator_fallback(
 
     ipa.sssd.stop()
     ipa.sssd.clear(db=True, memcache=True, logs=True)
-    _seed_stale_kdcinfo_files(ipa, trusted_realm, _resolved_address(ipa, trusted.host.hostname))
+    ipa.kdcinfo.remove_all()
+    ipa.kdcinfo.seed_stale(trusted_realm, ipa.kdcinfo.resolved_address(trusted.host.hostname))
     ipa.sssd.start()
 
-    _seed_stale_kdcinfo_files(client, trusted_realm, _resolved_address(client, trusted.host.hostname))
+    client.kdcinfo.remove_all()
+    client.kdcinfo.seed_stale(trusted_realm, client.kdcinfo.resolved_address(trusted.host.hostname))
+    _seed_unrelated_realm_file(client, client.kdcinfo.resolved_address(trusted.host.hostname))
     client.sssd.start()
 
     result = client.tools.wait_for_condition(f"id {fqn}")
@@ -293,7 +308,7 @@ def test_kdcinfo__ipa_trust_subdomain_upper_case_and_locator_fallback(
     assert client.auth.ssh.password(fqn, "Secret123"), "Trusted SSH login failed!"
 
     _assert_upper_kdcinfo_and_cleanup(client, trusted_realm)
-    if f"kdcinfo.{trusted_realm.upper()}" in _list_pubconf(ipa):
+    if f"kdcinfo.{trusted_realm.upper()}" in ipa.kdcinfo.files():
         _assert_upper_kdcinfo_and_cleanup(ipa, trusted_realm)
 
     _assert_locator_fallback_and_precedence(
@@ -327,9 +342,9 @@ def test_kdcinfo__locator_uppercases_ascii_realms_in_any_locale(client: Client):
     if locale.rc != 0:
         pytest.skip("tr_TR.UTF-8 locale is not available on the client")
 
-    _isolate_krb5_conf(client, "IPA.EXAMPLE.TEST")
-    client.fs.backup(f"{PUBCONF}/kdcinfo.IPA.EXAMPLE.TEST")
-    client.fs.write(f"{PUBCONF}/kdcinfo.IPA.EXAMPLE.TEST", "127.0.0.1:99\n")
+    client.kdcinfo.isolate_krb5_conf("IPA.EXAMPLE.TEST")
+    client.fs.backup(client.kdcinfo.path("kdc", "IPA.EXAMPLE.TEST"))
+    client.fs.write(client.kdcinfo.path("kdc", "IPA.EXAMPLE.TEST"), "127.0.0.1:99\n")
 
     result = client.host.conn.run(
         "printf 'Secret123\\n' | env LC_ALL=tr_TR.UTF-8 SSSD_KRB5_LOCATOR_DEBUG=1 KRB5_TRACE=/dev/stderr "
